@@ -2,7 +2,7 @@ import logging
 import os
 import pathlib
 import socket
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 import ics.utils.cmd as cmdUtils
 import ics.utils.sps.fits as fits
@@ -14,9 +14,15 @@ from ics.iicActor.utils.subcmd import CmdRet, SubCmd
 from ics.iicActor.utils.versions import collectVersions
 from ics.iicActor.utils.visited import VisitedCmd
 from ics.utils.fits import mhs as fitsMhs
+from ics.utils.sps.exposureTiming import ExposureTiming
 from opscore.utility.qstr import qstr
 from pfs.datamodel import PfsConfig, InstrumentStatusFlag
 from pfs.datamodel.utils import convertToIso8601Utc
+
+
+def midExposure(start, end):
+    """ISO-formatted UTC middle of the integration window from start to end, both timezone-aware datetimes."""
+    return convertToIso8601Utc((start + (end - start) / 2).isoformat())
 
 
 class SpsExpose(VisitedCmd):
@@ -33,6 +39,8 @@ class SpsExpose(VisitedCmd):
         self.isPfsConfigFallback = False
         self.doWritePfsConfig = True
         self.mcsExposureBefore = mcsExposureBefore
+        self.exptime = kwargs.get('exptime')
+        self.noShutter = kwargs.get('noShutter', False)
 
         self.logger = logging.getLogger('spsExpose')
 
@@ -221,19 +229,46 @@ class SpsExpose(VisitedCmd):
                                                      camMask=pfsConfig.camMask, instStatusFlag=pfsConfig.instStatusFlag,
                                                      requestedAt=pfsConfig.obstime)
 
-        # writing pfsConfig right away since it doesn't need any further update.
-        if self.exptype in ['bias', 'dark']:
-            self.writePfsConfig(pfsConfig, doRaise=True)
+        self.writeIfFinal(pfsConfig)
 
         return pfsConfig
+
+    def writeIfFinal(self, pfsConfig):
+        """Write pfsConfig before the exposure if sps will not update it.
+
+        sps generates neither exposureTimings nor fiberIllumination for a bias, a dark or a noShutter exposure. The
+        obstime of a noShutter exposure is set to the middle of its expected ramp, see expectedRampWindow; biases and
+        darks keep the time the pfsConfig was made.
+        """
+        if self.noShutter:
+            pfsConfig.obstime = midExposure(*self.expectedRampWindow())
+        elif self.exptype not in ['bias', 'dark']:
+            return
+
+        self.writePfsConfig(pfsConfig, doRaise=True)
+
+    def expectedRampWindow(self):
+        """When the H4 ramp of a noShutter exposure commanded now takes its first and last read, as UTC datetimes.
+
+        The ramp is sized and timed with the model sps uses, see ics.utils.sps.exposureTiming, and runs to its planned
+        last read since no shutter close ends it.
+        """
+        nirTiming = self.sequence.engine.keyRepo.getNirTiming(self.sequence.cams)
+        readTime, irpRatio = nirTiming['h4ReadTime'], nirTiming['h4IrpRatio']
+
+        exposureTiming = ExposureTiming.fromInstdata()
+        nRead = exposureTiming.nH4Read(self.exptime or 0, readTime, irpRatio)
+
+        now = datetime.now(timezone.utc)
+        return (now + timedelta(seconds=exposureTiming.h4ReadDoneTime(readTime, 1)),
+                now + timedelta(seconds=exposureTiming.h4ReadDoneTime(readTime, nRead)))
 
     def setExposureTimings(self, startedAt, endedAt):
         """Set pfsConfig obstime to the middle of the integration window, given in ISO-formatted UTC."""
         if self.pfsConfig is None:
             return
 
-        start, end = datetime.fromisoformat(startedAt), datetime.fromisoformat(endedAt)
-        self.pfsConfig.obstime = convertToIso8601Utc((start + (end - start) / 2).isoformat())
+        self.pfsConfig.obstime = midExposure(datetime.fromisoformat(startedAt), datetime.fromisoformat(endedAt))
 
     def updateFiberIllumination(self, status):
         """Update fiber illumination status based on configuration settings."""
