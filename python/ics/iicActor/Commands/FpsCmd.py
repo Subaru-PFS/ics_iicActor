@@ -55,6 +55,7 @@ class FpsCmd(object):
             ('nearDotConvergence',
              f'@(phi|theta) [<designId>] [<exptime>] [<maskFile>] [@(noHome)] {translate.seqArgs}',
              self.nearDotConvergenceCmd),
+            ('measureClipLevel', f'{translate.seqArgs}', self.measureClipLevel),
         ]
 
         # Define typed command arguments for the above commands.
@@ -237,6 +238,49 @@ class FpsCmd(object):
 
         moveToDesign = fpsSequence.MoveToPfsDesign.fromCmdKeys(self.actor, cmdKeys, designId=designId)
         self.engine.runInThread(cmd, moveToDesign)
+
+    @singleShot
+    def measureClipLevel(self, cmd):
+        """
+        `iic measureClipLevel [name=\"SSS\"] [comments=\"SSS\"]`
+
+        Ramp the fiducial LEDs and the bia up together, take MCS frames at each level, and have mcs measure the
+        clip level of its reads (mcs measureClipLevel). The exposure time, the frames per level and the LED duty
+        cycle and bia power of each level are the measureClipLevel configuration. The LED period and duty cycle
+        and the bia power of each enu are read first, and restored at the end.
+
+        Parameters
+        ---------
+        name : `str`
+           To be inserted in opdb:iic_sequence.name.
+        comments : `str`
+           To be inserted in opdb:iic_sequence.comments.
+        """
+        self.runClipLevelRamp(cmd)
+
+    def runClipLevelRamp(self, cmd):
+        """Read the LED and bia settings, then build and run a ClipLevelRamp that restores them."""
+        cmdKeys = cmd.cmd.keywords
+        enus = sorted(name for name in self.actor.models if name.startswith('enu_sm'))
+
+        try:
+            ledRestore = fpsSequence.ledSettings(self._statusKeys(cmd, 'peb', 'led status'))
+            biaRestore = {enu: fpsSequence.biaPower(self._statusKeys(cmd, enu, 'bia status')) for enu in enus}
+            ramp = fpsSequence.ClipLevelRamp.fromCmdKeys(self.actor, cmdKeys, ledRestore, biaRestore)
+        except Exception as e:
+            cmd.fail(f'text="cannot measure the clip level: {e}"')
+            return
+
+        cmd.inform(f'text="restoring after the ramp: led period={ledRestore[0]} dutycycle={ledRestore[1]}, '
+                   f'bia power {biaRestore}"')
+        self.engine.run(cmd, ramp)
+
+    def _statusKeys(self, cmd, actor, cmdStr):
+        """Keywords of the replies to a status command, by lower case name; raise if it fails."""
+        cmdVar = self.actor.cmdr.call(actor=actor, cmdStr=cmdStr, forUserCmd=cmd, timeLim=15)
+        if cmdVar.didFail:
+            raise RuntimeError(f'{actor} {cmdStr} failed')
+        return fpsSequence.replyKeys(cmdVar)
 
     @singleShot
     def moveToHome(self, cmd):

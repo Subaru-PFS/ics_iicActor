@@ -1,8 +1,16 @@
+import math
 import os
 
 import ics.iicActor.utils.translate as translate
 import ics.utils.cmd as cmdUtils
-from ics.iicActor.utils.visited import VisitedSequence
+from opscore.utility.qstr import qstr
+from ics.iicActor.utils.visited import VisitedCmd, VisitedSequence
+
+MAX_LED_DUTY_CYCLE = 10
+"""Highest duty cycle (%) iic measureClipLevel drives the fiducial LEDs at."""
+
+LED_STEPS_PER_PERCENT = 10.23
+"""Steps of the peb LED duty cycle per percent: the board takes a whole number of steps."""
 
 TARGET_MASK_MIN_ITERATIONS = 10
 """Least number of iterations of a convergence with a targetMaskFile, whose parked cobras ramp onto their dots."""
@@ -45,6 +53,133 @@ class FpsSequence(VisitedSequence):
 
         if cableBLampOn:
             self.tail.add('dcb', 'power off cableB')
+
+
+class FrameIdsCmd(VisitedCmd):
+    """A subcommand given the frameIds of the MCS exposures before it in its sequence, those whose frameId is
+    allocated from the visit."""
+
+    @property
+    def cmdStrAndVisit(self):
+        frameIds = [subCmd.frameId for subCmd in self.sequence.cmdList
+                    if subCmd.actor == 'mcs' and subCmd.cmdHead == 'expose' and subCmd.parseFrameId]
+        return f'{self.cmdStr} frameIds={",".join(str(frameId) for frameId in frameIds)}'
+
+
+def checkRamp(exptime, nExposures, ledDutyCycle, biaPower):
+    """Raise ValueError unless the exposure time is positive, there are two frames per level at least, and the
+    two ramps have the same levels, two at least, every one higher than the one before, the LED duty cycle in
+    (0, `MAX_LED_DUTY_CYCLE`] % and the bia power in (0, 100] %."""
+    if not exptime > 0:
+        raise ValueError(f'exptime {exptime} must be positive')
+    if nExposures < 2:
+        raise ValueError(f'nExposures {nExposures}: the clip level needs two frames per level at least')
+    if len(ledDutyCycle) != len(biaPower) or len(ledDutyCycle) < 2:
+        raise ValueError(f'ledDutyCycle {ledDutyCycle} and biaPower {biaPower} must give the same levels, two at least')
+    for name, values, highest in (('ledDutyCycle', ledDutyCycle, MAX_LED_DUTY_CYCLE), ('biaPower', biaPower, 100)):
+        if not all(0 < value <= highest for value in values):
+            raise ValueError(f'{name} {values} must be in (0, {highest}] %')
+        if any(after <= before for before, after in zip(values, values[1:])):
+            raise ValueError(f'{name} {values} must rise at every level')
+
+
+def replyKeys(cmdVar):
+    """Keywords of the replies to a command, by lower case name."""
+    return {name.lower(): key for name, key in cmdUtils.cmdVarToKeys(cmdVar).items()}
+
+
+def ledSettings(keys):
+    """Period (us) and duty cycle (%) the peb LEDs are on with, from the replies to peb led status.
+
+    The board holds a whole number of steps, keeps the whole number below what it is given, and peb reports
+    it to 0.1 %. The duty cycle returned is half a step above the lowest number of steps reported as that
+    value, to 0.001 %: restored, it is reported the same, at most one step below what the board held.
+    """
+    reported = f'{float(keys["dutycycle"].values[1]):0.1f}'
+    first = max(math.floor((float(reported) - 0.05) * LED_STEPS_PER_PERCENT), 0)
+    steps = next((k for k in range(first, first + 3) if f'{k / LED_STEPS_PER_PERCENT:0.1f}' == reported),
+                 round(float(reported) * LED_STEPS_PER_PERCENT))
+    return int(keys['ledperiod'].values[1]), round((steps + 0.5) / LED_STEPS_PER_PERCENT, 3)
+
+
+def biaPower(keys):
+    """Power (%) an enu's bia is configured with, from the replies to its bia status, to 0.001 %: the enu
+    takes the nearest of 255 steps."""
+    return round(int(keys['biaconfig'].values[2]) * 100 / 255, 3)
+
+
+class ClipLevelRamp(FpsSequence):
+    """MCS frames at levels of the fiducial LEDs and the bia ramped up together, and the clip level of the MCS
+    reads they give (mcs measureClipLevel).
+
+    The tail turns the LEDs and the bia off, restores the LED period and duty cycle and the bia power of each
+    enu found before the ramp, and turns the LEDs off again; it runs also when the sequence, or its
+    finalization, fails, and a step of it that does not succeed is warned about by name.
+    """
+    seqtype = 'measureClipLevel'
+
+    def __init__(self, exptime, nExposures, ledDutyCycle, biaPower, ledRestore, biaRestore, **fpsKeys):
+        """
+        Parameters
+        ----------
+        exptime : `float`
+            MCS exposure time (s).
+        nExposures : `int`
+            MCS frames per level.
+        ledDutyCycle, biaPower : `list` of `float`
+            LED duty cycle (%) and bia power (%) of each level, dimmest first (see `checkRamp`).
+        ledRestore : (`int`, `float`)
+            LED period (us) and duty cycle (%) to restore; the ramp keeps the period.
+        biaRestore : `dict`
+            Bia power (%) to restore, by enu actor.
+        """
+        super().__init__(**fpsKeys)
+        checkRamp(exptime, nExposures, ledDutyCycle, biaPower)
+        ledPeriod, ledDutyCycleBefore = ledRestore
+
+        for dutyCycle, power in zip(ledDutyCycle, biaPower):
+            self.add('sps', 'bia on', power=power)
+            self.add('peb', 'led config', ledperiod=ledPeriod, dutycycle=dutyCycle)
+            self.add('peb', 'led on')
+            for _ in range(nExposures):
+                self.add('mcs', 'expose object', exptime=exptime, noCentroid=True, parseFrameId=True,
+                         timeLim=60 + exptime)
+
+        list.append(self, FrameIdsCmd(self, 'mcs', 'measureClipLevel', nExposures=nExposures, timeLim=300))
+
+        restore = [self.instantiate('peb', 'led off'), self.instantiate('sps', 'bia off'),
+                   self.instantiate('peb', 'led config', ledperiod=ledPeriod, dutycycle=ledDutyCycleBefore)]
+        restore += [self.instantiate(enu, 'bia', power=power) for enu, power in sorted(biaRestore.items())]
+        restore += [self.instantiate('peb', 'led off')]
+        self.tail[:0] = restore
+
+    def finalize(self):
+        """Finalize as any sequence, then run what of the tail did not run, and warn about each step of the
+        tail that did not succeed."""
+        try:
+            super().finalize()
+        finally:
+            cmd = self.getCmd()
+            for subCmd in self.tail:
+                if not subCmd.cmdRet.wasCalled:
+                    try:
+                        subCmd.callAndUpdate(cmd)
+                    except Exception as e:
+                        cmd.warn(f'text={qstr(f"{subCmd.fullCmd}: {e}")}')
+            notDone = [subCmd.fullCmd for subCmd in self.tail if not subCmd.cmdRet.succeed]
+            if notDone:
+                failed = '; '.join(notDone)
+                cmd.warn(f'text={qstr(f"tail steps that did not succeed, LED and bia may not be restored: {failed}")}')
+
+    @classmethod
+    def fromCmdKeys(cls, iicActor, cmdKeys, ledRestore, biaRestore):
+        """Defining rules to construct ClipLevelRamp object."""
+        seqKeys = translate.seqKeys(cmdKeys)
+        config = iicActor.actorConfig['measureClipLevel']
+        illuminators = translate.illuminatorKeys(iicActor.actorConfig)
+
+        return cls(float(config['exptime']), int(config['nExposures']), list(config['ledDutyCycle']),
+                   list(config['biaPower']), ledRestore, biaRestore, **illuminators, **seqKeys)
 
 
 class BoresightLoop(FpsSequence):
