@@ -118,7 +118,7 @@ class MoveToPfsDesign(FpsSequence):
 
     def __init__(self, designId, nIteration, tolerance, exptime, noHome, twoStepsOff, shortExpOff, noTweak,
                  skipFiducialInterferenceCheck, maskFile=False, targetMaskFile=False, dotTarget=None,
-                 dotLanding=None, dotCalib=None, aimLanding=False, **fpsKeys):
+                 dotLanding=None, dotCalib=None, aimLanding=False, noBlindMove=False, **fpsKeys):
         super().__init__(**fpsKeys)
 
         # The black-dot depths and calibration are fps's own unless a sequence names them.
@@ -131,7 +131,7 @@ class MoveToPfsDesign(FpsSequence):
                  tolerance=tolerance, maskFile=maskFile, targetMaskFile=targetMaskFile, exptime=exptime,
                  goHome=not noHome, twoStepsOff=twoStepsOff,
                  shortExpOff=shortExpOff, noTweak=noTweak, skipFiducialInterferenceCheck=skipFiducialInterferenceCheck,
-                 aimLanding=aimLanding, **dotKeys, timeLim=600)
+                 aimLanding=aimLanding, noBlindMove=noBlindMove, **dotKeys, timeLim=600)
 
     @classmethod
     def fromCmdKeys(cls, iicActor, cmdKeys, designId):
@@ -208,6 +208,8 @@ class FastRoach(MoveToPfsDesign):
     With postFrame, fps measureBlindMove follows the convergence: one MCS frame, the next of the same
     visit, without moving any cobra -- where every cobra ended after the blind moves.  No pfsConfig is
     made for it, and on real dots nothing else is recorded.
+
+    With noBlindMove, the cobras stay at the landing depth, and fps doBlindMove pushes them later.
     """
     seqtype = 'fastRoach'
 
@@ -218,13 +220,16 @@ class FastRoach(MoveToPfsDesign):
             self.add('fps', 'measureBlindMove', timeLim=60 + kwargs['exptime'])
 
     @classmethod
-    def fromCmdKeys(cls, iicActor, cmdKeys, designId):
+    def fromCmdKeys(cls, iicActor, cmdKeys, designId, noBlindMove=False):
         seqKeys = translate.seqKeys(cmdKeys)
         maskFile = translate.getMaskFilePathFromCmd(cmdKeys, iicActor.actorConfig)
         illuminators = translate.illuminatorKeys(iicActor.actorConfig)
         fastRoachConfig = translate.resolveCmdConfig(cmdKeys, iicActor.actorConfig, 'fastRoach')
         postFrame = bool(fastRoachConfig.pop('postFrame', False)) or 'postFrame' in cmdKeys
-        return cls(designId, maskFile=maskFile, postFrame=postFrame, **fastRoachConfig, **seqKeys, **illuminators)
+        # The quartz of iic fastRoach landingTrace, not a convergence parameter.
+        fastRoachConfig.pop('landingTrace', None)
+        return cls(designId, maskFile=maskFile, postFrame=postFrame, noBlindMove=noBlindMove, **fastRoachConfig,
+                   **seqKeys, **illuminators)
 
 
 class BlindMoveRun(MoveToPfsDesign):
