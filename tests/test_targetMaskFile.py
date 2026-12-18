@@ -1,4 +1,4 @@
-"""iic moveToPfsDesign targetMaskFile: passed to fps as a maskFile path."""
+"""iic moveToPfsDesign maskFile and targetMaskFile: passed to fps as maskFile paths."""
 import types
 
 import pytest
@@ -52,3 +52,23 @@ def test_targetMaskFileIterations(monkeypatch):
     assert 'iteration=12' in fpsCommand(CmdKeys(targetMaskFile=['MOD4_group1'], nIteration=[12])).split()
     assert 'iteration=8' in fpsCommand(CmdKeys()).split()
     assert 'iteration=6' in fpsCommand(CmdKeys(nIteration=[6])).split()
+
+
+def test_maskFileGoesToFps(monkeypatch):
+    monkeypatch.setattr(fpsSequenceList.os.path, 'isfile', lambda path: True)
+    cmdStr = fpsCommand(CmdKeys(maskFile=['ENG_DATA_9_optionA_config01']))
+    assert 'maskFile=/data/fps/maskFiles/ENG_DATA_9_optionA_config01.csv' in cmdStr.split(), cmdStr
+    assert 'targetMaskFile=' not in cmdStr, cmdStr
+
+
+def test_maskFileWithTargetMaskFile(monkeypatch):
+    monkeypatch.setattr(fpsSequenceList.os.path, 'isfile', lambda path: True)
+    words = fpsCommand(CmdKeys(maskFile=['moveAll'], targetMaskFile=['MOD4_group1'])).split()
+    assert 'maskFile=/data/fps/maskFiles/moveAll.csv' in words
+    assert 'targetMaskFile=/data/fps/maskFiles/MOD4_group1.csv' in words
+
+
+def test_missingMaskFile(monkeypatch):
+    monkeypatch.setattr(fpsSequenceList.os.path, 'isfile', lambda path: False)
+    with pytest.raises(ValueError, match='ENG_DATA_9_typo.csv does not exist'):
+        fpsCommand(CmdKeys(maskFile=['ENG_DATA_9_typo']))
