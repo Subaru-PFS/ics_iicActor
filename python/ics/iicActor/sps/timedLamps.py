@@ -25,12 +25,23 @@ class TimedLampsSequence(SpsSequence):
     def expose(self, exptype, lampKeys, cams, duplicate=1, windowKeys=None, slideSlit=None):
         """Override expose function to handle dcb/pfilamps lampKeys arguments."""
 
-        def prepareTotalLampTime(timedLamps, candidates=('hgcd', 'hgar')):
-            [lamp] = [lamp for lamp in candidates if lamp in timedLamps]
+        def prepareTotalLampTime(timedLamps):
+            """One prepare lighting every requested lamp for the whole run, each for the total of its own time.
+
+            Raises ValueError for duplicated exposures with a lamp shorter than the others: it is lit
+            once, so it would be off for the later exposures.
+            """
             arms = set([cam.arm for cam in cams])
-            estimatedTime = TimedLampsSequence.computeLampTotalSecs(timedLamps[lamp], arms=arms, duplicate=duplicate,
-                                                                     h4ReadSecs=h4ReadTime, h4IrpRatio=h4IrpRatio)
-            return estimatedTime, f'prepare {lamp}={estimatedTime}'
+            lampTimes = {lamp: timedLamps[lamp] for lamp in lampState.allLamps if timedLamps.get(lamp)}
+            if duplicate > 1 and len(set(lampTimes.values())) > 1:
+                times = ' '.join(f'{lamp}={secs}' for lamp, secs in lampTimes.items())
+                raise ValueError(f'{times}: a lamp shorter than the others is lit once for the whole run, '
+                                 f'so it would be off for the later exposures; use duplicate=1')
+            totalSecs = {lamp: TimedLampsSequence.computeLampTotalSecs(lampTime, arms=arms, duplicate=duplicate,
+                                                                       h4ReadSecs=h4ReadTime, h4IrpRatio=h4IrpRatio)
+                         for lamp, lampTime in lampTimes.items()}
+            lamps = ' '.join(f'{lamp}={secs}' for lamp, secs in totalSecs.items())
+            return max(totalSecs.values()), f'prepare {lamps}'
 
         windowKeys = dict() if windowKeys is None else windowKeys
         lampKeys = lampKeys.copy()
@@ -72,7 +83,7 @@ class TimedLampsSequence(SpsSequence):
             bckIlluminators.append(self.lightSource.lampsActor)
 
         if doIisImmediateGo:
-            estimatedIisTime, IisCmdStr = prepareTotalLampTime(iisKeys, candidates=('hgar',))
+            estimatedIisTime, IisCmdStr = prepareTotalLampTime(iisKeys)
             warmup += [('iis', IisCmdStr, dict()),
                        ('iis', 'waitForReadySignal', dict(timeLim=240)),
                        ('iis', 'go noWait', dict())]

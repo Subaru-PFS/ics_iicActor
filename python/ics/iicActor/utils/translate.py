@@ -78,9 +78,28 @@ def timedLampsCmdStr(timedLamps):
     return len(lamps) != 0, exptime, f'prepare {" ".join(lamps)}'
 
 
+# Lamps warmed once and lit for the whole run, see TimedLampsSequence.expose.
+SLOW_LAMPS = ('hgcd', 'hgar')
+
+
+def capToSlowLamp(lampTimes):
+    """Cap every lamp time, in seconds, to the time of the slow lamp among them, if any.
+
+    The slow lamp sets the exposure time, so no lamp is asked for longer than it.
+    """
+    slowTimes = [lampTimes[lamp] for lamp in SLOW_LAMPS if lampTimes.get(lamp)]
+    if not slowTimes:
+        return lampTimes
+    cap = min(slowTimes)
+    return {lamp: min(secs, cap) for lamp, secs in lampTimes.items()}
+
+
 def lampsKeys(cmdKeys):
     """
     Build lamp timing dictionary from cmdKeys.
+
+    With HgCd or HgAr (`SLOW_LAMPS`), a longer lamp is capped to its time, on pfilamps and IIS
+    separately.
 
     If 'doShutterTiming' is set, a fixed overhead (5 s) is added to all lamp
     durations so lamps stay ON slightly longer than the shutter exposure.
@@ -101,14 +120,20 @@ def lampsKeys(cmdKeys):
     doShutterTiming = 'doShutterTiming' in cmdKeys
     overHead = 5 if doShutterTiming else 0
 
-    keys = {name: int(round(cmdKeys[name].values[0]) + overHead) for name in lampState.allLamps if name in cmdKeys}
-    iisKeys = {name: int(round(cmdKeys[toIisArg(name)].values[0]) + overHead) for name in lampState.allLamps if
-               toIisArg(name) in cmdKeys}
+    def lampOnTimes(requested):
+        # a lamp asked for 0 s stays off, the overhead does not light it.
+        capped = capToSlowLamp({name: int(round(secs)) for name, secs in requested.items()})
+        return {name: secs + overHead if secs > 0 else 0 for name, secs in capped.items()}
+
+    keys = lampOnTimes({name: cmdKeys[name].values[0] for name in lampState.allLamps if name in cmdKeys})
+    iisKeys = lampOnTimes({name: cmdKeys[toIisArg(name)].values[0] for name in lampState.allLamps
+                           if toIisArg(name) in cmdKeys})
 
     if not (keys or iisKeys):
         raise ValueError('no lamps has been specified')
 
-    keys['shutterTiming'] = max(list(keys.values()) + list(iisKeys.values())) - overHead if doShutterTiming else 0
+    keys['shutterTiming'] = max([0] + [secs - overHead for secs in list(keys.values()) + list(iisKeys.values())
+                                       if secs]) if doShutterTiming else 0
     keys['iis'] = iisKeys
 
     return keys
