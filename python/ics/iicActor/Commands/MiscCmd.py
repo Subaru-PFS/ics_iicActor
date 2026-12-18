@@ -4,6 +4,7 @@ from importlib import reload
 import ics.iicActor.sequenceList.fps as fpsSequenceList
 import ics.iicActor.sequenceList.misc as miscSequenceList
 import ics.iicActor.sequenceList.sps as spsSequenceList
+import ics.iicActor.sequenceList.sps.calib as calibSequenceList
 import ics.iicActor.sps.sequence as spsSequence
 import ics.iicActor.utils.lib as iicUtils
 import ics.iicActor.utils.translate as translate
@@ -55,7 +56,8 @@ class MiscCmd(object):
             ('fiberIdentification', f'[<fiberGroups>] {commonArgs}', self.fiberIdentification),
             ('dotRoach', f'[<exptime>] [<maskFile>] [@(hscLamps)] [<mode>] {identArgs} {translate.seqArgs}',
              self.dotRoach),
-            ('fastRoach', f'[<maskFile>] [@postFrame] {translate.seqArgs}', self.fastRoach),
+            ('fastRoach', f'[<maskFile>] [@postFrame] [@landingTrace] [<halogen>] {identArgs} {translate.seqArgs}',
+             self.fastRoach),
             ('thetaPhiScan', 'start', self.startNewThetaPhiScan),
             ('thetaPhiScan', f'takeNextTheta [<groupId>] [<thetaAngle>] [<exptime>] {identArgs} {translate.seqArgs}',
              self.takeNextThetaPhiScan),
@@ -110,6 +112,7 @@ class MiscCmd(object):
                                         keys.Key('dotThetaOffset', types.Float(), units='deg',
                                                  help='turn of the black dots about the cobra centres'),
                                         keys.Key('calibId', types.Int(), help='blind-move calibration'),
+                                        keys.Key('halogen', types.Float(), help='quartz halogen lamp on time'),
                                         )
 
     @property
@@ -365,15 +368,52 @@ class MiscCmd(object):
     def fastRoach(self, cmd):
         """Converge every working cobra, or those of maskFile, onto its black dot in one convergence.
 
-        With postFrame, then take one MCS frame of where they ended.
+        With postFrame, then take one MCS frame of where they ended.  With landingTrace, the
+        convergence stops at the landing depth, a scienceTrace is taken there, and fps doBlindMove
+        then pushes the cobras to their target depth.
         """
         self._fastRoach(cmd)
+
+    def _landingTrace(self, cmdKeys):
+        """The scienceTrace of fastRoach landingTrace.
+
+        Its halogen time and cameras come from the command, else from fastRoach.landingTrace of the iic
+        config: exptime, and idDict as keysToCam takes it.
+
+        Raises
+        ------
+        ValueError
+            Neither the command nor the config gives the halogen time.
+        """
+        traceConfig = self.actor.actorConfig['fastRoach'].get('landingTrace') or {}
+        halogen = cmdKeys['halogen'].values[0] if 'halogen' in cmdKeys else traceConfig.get('exptime')
+        if halogen is None:
+            raise ValueError('no halogen time: give halogen=, or fastRoach.landingTrace.exptime in the iic config')
+        cams = spsSequence.SpsSequence.keysToCam(self.actor, cmdKeys, configDict=traceConfig.get('idDict'))
+        seqKeys = translate.seqKeys(cmdKeys)
+        return calibSequenceList.ScienceTrace(cams, dict(halogen=int(round(halogen))), 1, translate.windowKeys(cmdKeys),
+                                              name=seqKeys['name'], groupId=seqKeys['groupId'],
+                                              comments='fastRoach landing depth')
 
     def _fastRoach(self, cmd):
         cmdKeys = cmd.cmd.keywords
         if 'fastRoach' not in self.actor.actorConfig:
             cmd.fail('text="no fastRoach section in the iic config (pfs_instdata iic.yaml)"')
             return
+
+        landingTrace = 'landingTrace' in cmdKeys
+        trace = None
+        if landingTrace:
+            postFrame = 'postFrame' in cmdKeys or self.actor.actorConfig['fastRoach'].get('postFrame', False)
+            if postFrame:
+                cmd.fail('text="fastRoach: postFrame measures the push of the convergence, which landingTrace '
+                         'moves after the trace; use one or the other"')
+                return
+            try:
+                trace = self._landingTrace(cmdKeys)
+            except Exception as e:
+                cmd.fail(f'text={qstr(f"fastRoach landingTrace: {e}")}')
+                return
 
         maskFileArgs = translate.getMaskFileArgsFromCmd(cmdKeys, self.actor.actorConfig)
         cmdVar = self._callFps(cmd, f'createBlackDotDesign {maskFileArgs}'.strip(), 10)
@@ -382,8 +422,30 @@ class MiscCmd(object):
         designId = int(cmdUtils.cmdVarToKeys(cmdVar)['fpsDesignId'].values[0], 16)
         self.actor.declareFpsDesign(cmd, designId=designId)
 
-        fastRoach = fpsSequenceList.FastRoach.fromCmdKeys(self.actor, cmdKeys, designId=designId)
-        self.engine.run(cmd, fastRoach)
+        fastRoach = fpsSequenceList.FastRoach.fromCmdKeys(self.actor, cmdKeys, designId=designId,
+                                                          noBlindMove=landingTrace)
+        if not landingTrace:
+            self.engine.run(cmd, fastRoach)
+            return
+
+        self.engine.run(cmd, fastRoach, doFinish=False, failCmd=False)
+        if fastRoach.status.flag != Flag.FINISHED:
+            cmd.fail('text="fastRoach: convergence not completed; no trace taken, nothing pushed"')
+            return
+
+        # The push is what hides the fibres: it runs whether the trace was taken or not.
+        try:
+            self.engine.run(cmd, trace, doFinish=False, failCmd=False)
+            traced = trace.status.flag == Flag.FINISHED
+        except Exception as e:
+            cmd.warn(f'text={qstr(f"fastRoach landing trace not started: {e}")}')
+            traced = False
+        if self._callFps(cmd, 'doBlindMove', 60) is None:
+            return
+        if not traced:
+            cmd.fail('text="fastRoach: landing trace not completed; the cobras were pushed"')
+            return
+        cmd.finish('text="fastRoach: converged, traced at the landing depth, pushed"')
 
     @singleShot
     def dotRoach(self, cmd):

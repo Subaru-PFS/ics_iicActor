@@ -3,6 +3,7 @@ import types
 
 import ics.iicActor.Commands.MiscCmd as miscCmdModule
 import ics.iicActor.sequenceList.fps as fpsSequenceList
+from ics.iicActor.utils.sequenceStatus import Flag
 
 MOVE_TO_PFS_DESIGN = dict(exptime=4.8, nIteration=8, tolerance=0.005, noHome=False, twoStepsOff=False,
                           shortExpOff=False, noTweak=False, skipFiducialInterferenceCheck=False)
@@ -147,3 +148,155 @@ def test_fastRoachPostFrameBeforeTheIlluminatorsGoOff():
     fastRoach = fpsSequenceList.FastRoach.fromCmdKeys(actor, CmdKeys(postFrame=[]), designId=0x1234)
     assert fullCommands(fastRoach)[-1] == 'fps measureBlindMove', fullCommands(fastRoach)
     assert [f'{subCmd.actor} {subCmd.cmdStr}' for subCmd in fastRoach.tail] == ['mcs biaControl off', 'peb led off']
+
+
+def test_fastRoachNoBlindMove():
+    """noBlindMove stops the convergence at the landing depth; without it fps pushes as usual."""
+    actor = types.SimpleNamespace(actorConfig=CONFIG)
+    landing = fpsSequenceList.FastRoach.fromCmdKeys(actor, CmdKeys(), designId=0x1234, noBlindMove=True)
+    assert 'noBlindMove' in fpsCommand(landing).split(), fpsCommand(landing)
+    pushed = fpsSequenceList.FastRoach.fromCmdKeys(actor, CmdKeys(), designId=0x1234)
+    assert 'noBlindMove' not in fpsCommand(pushed), fpsCommand(pushed)
+
+
+def test_fastRoachLandingTraceIsNotAConvergenceParameter():
+    """Neither the config's landingTrace section nor the flag reaches fps moveToPfsDesign."""
+    actor = withFastRoach(landingTrace=dict(exptime=20, idDict=dict(arm='b,r')))
+    for keys in (CmdKeys(), CmdKeys(landingTrace=[])):
+        fastRoach = fpsSequenceList.FastRoach.fromCmdKeys(actor, keys, designId=0x1234, noBlindMove=True)
+        assert 'landingTrace' not in fpsCommand(fastRoach), fpsCommand(fastRoach)
+
+
+class LandingCmd(Cmd):
+    """A user command recording its replies, finish and warn included."""
+
+    def finish(self, text=''):
+        self.replies.append((':', text))
+
+    def warn(self, text):
+        self.replies.append(('w', text))
+
+
+class ScienceTrace:
+    """Stands for the sps scienceTrace sequence, recording what it is built with."""
+    seqtype = 'scienceTrace'
+
+    def __init__(self, cams, lampsKeys, duplicate, windowKeys, **seqKeys):
+        self.cams, self.lampsKeys, self.duplicate, self.seqKeys = cams, lampsKeys, duplicate, seqKeys
+        self.status = types.SimpleNamespace(flag=Flag.INIT)
+
+
+def landingTraceMisc(monkeypatch, landingTrace=None, failed=(), pushFails=False, traceRaises=False):
+    """A MiscCmd for fastRoach landingTrace; the sequences of the types in `failed` do not complete.
+
+    `misc.log` records the fps commands, the sequences run and the cameras configDict asked for.
+    """
+    monkeypatch.setattr(miscCmdModule.calibSequenceList, 'ScienceTrace', ScienceTrace)
+    misc = miscCmd('0x00000000abcdef01')
+    fastRoachConfig = dict(CONFIG['fastRoach'])
+    if landingTrace is not None:
+        fastRoachConfig['landingTrace'] = landingTrace
+    misc.actor.actorConfig = dict(CONFIG, fastRoach=fastRoachConfig)
+
+    def keysToCam(cmdKeys, configDict=None):
+        misc.log.append(('cams', configDict))
+        return ['b1', 'r1']
+
+    misc.actor.spsConfig = types.SimpleNamespace(keysToCam=keysToCam)
+
+    def run(cmd, sequence, **kwargs):
+        misc.log.append(('run', sequence))
+        if traceRaises and sequence.seqtype == 'scienceTrace':
+            raise RuntimeError('cameras busy')
+        sequence.status.flag = Flag.FAILED if sequence.seqtype in failed else Flag.FINISHED
+
+    misc.actor.engine.run = run
+    callFps = misc._callFps
+
+    def callFpsOrFail(cmd, cmdStr, timeLim, failCmd=True):
+        if pushFails and cmdStr == 'doBlindMove':
+            misc.log.append(('fps', cmdStr))
+            cmd.fail('text="fps failed"')
+            return None
+        return callFps(cmd, cmdStr, timeLim, failCmd=failCmd)
+
+    misc._callFps = callFpsOrFail
+    return misc
+
+
+def steps(misc):
+    """What the misc did, in order: fps commands and the seqtype of each sequence run."""
+    return [(kind, entry if kind == 'fps' else entry.seqtype) for kind, entry in misc.log
+            if kind in ('fps', 'run')]
+
+
+TRACE_CONFIG = dict(exptime=20, idDict=dict(arm='b,r'))
+
+
+def test_fastRoachLandingTrace(monkeypatch):
+    """Convergence to the landing, a scienceTrace there with the config's halogen and cameras, then the push."""
+    misc = landingTraceMisc(monkeypatch, TRACE_CONFIG)
+    cmd = LandingCmd(landingTrace=[])
+    misc._fastRoach(cmd)
+    assert steps(misc) == [('fps', 'createBlackDotDesign'), ('run', 'fastRoach'), ('run', 'scienceTrace'),
+                           ('fps', 'doBlindMove')], steps(misc)
+    assert ('cams', TRACE_CONFIG['idDict']) in misc.log
+    [fastRoach] = [entry for kind, entry in misc.log if kind == 'run' and entry.seqtype == 'fastRoach']
+    assert 'noBlindMove' in fpsCommand(fastRoach).split()
+    [trace] = [entry for kind, entry in misc.log if kind == 'run' and entry.seqtype == 'scienceTrace']
+    assert trace.lampsKeys == dict(halogen=20) and trace.duplicate == 1, (trace.lampsKeys, trace.duplicate)
+    assert cmd.replies[-1][0] == ':', cmd.replies
+
+
+def test_fastRoachLandingTraceHalogenFromTheCommand(monkeypatch):
+    misc = landingTraceMisc(monkeypatch, TRACE_CONFIG)
+    misc._fastRoach(LandingCmd(landingTrace=[], halogen=[34.6]))
+    [trace] = [entry for kind, entry in misc.log if kind == 'run' and entry.seqtype == 'scienceTrace']
+    assert trace.lampsKeys == dict(halogen=35), trace.lampsKeys
+
+
+def test_fastRoachLandingTraceWithoutAHalogenTimeMovesNothing(monkeypatch):
+    misc = landingTraceMisc(monkeypatch)
+    cmd = LandingCmd(landingTrace=[])
+    misc._fastRoach(cmd)
+    assert steps(misc) == [] and cmd.replies[-1][0] == 'f' and 'halogen' in cmd.replies[-1][1], cmd.replies
+
+
+def test_fastRoachLandingTraceRefusesPostFrame(monkeypatch):
+    misc = landingTraceMisc(monkeypatch, TRACE_CONFIG)
+    cmd = LandingCmd(landingTrace=[], postFrame=[])
+    misc._fastRoach(cmd)
+    assert steps(misc) == [] and cmd.replies[-1][0] == 'f', cmd.replies
+
+
+def test_fastRoachLandingTraceStopsWhenTheConvergenceFails(monkeypatch):
+    misc = landingTraceMisc(monkeypatch, TRACE_CONFIG, failed=('fastRoach',))
+    cmd = LandingCmd(landingTrace=[])
+    misc._fastRoach(cmd)
+    assert steps(misc) == [('fps', 'createBlackDotDesign'), ('run', 'fastRoach')], steps(misc)
+    assert cmd.replies[-1][0] == 'f', cmd.replies
+
+
+def test_fastRoachLandingTracePushesEvenWhenTheTraceFails(monkeypatch):
+    """The push is what hides the fibres: a failed trace still ends with the cobras pushed."""
+    misc = landingTraceMisc(monkeypatch, TRACE_CONFIG, failed=('scienceTrace',))
+    cmd = LandingCmd(landingTrace=[])
+    misc._fastRoach(cmd)
+    assert steps(misc)[-1] == ('fps', 'doBlindMove'), steps(misc)
+    assert cmd.replies[-1][0] == 'f' and 'pushed' in cmd.replies[-1][1], cmd.replies
+
+
+def test_fastRoachLandingTraceFailsWhenThePushFails(monkeypatch):
+    misc = landingTraceMisc(monkeypatch, TRACE_CONFIG, pushFails=True)
+    cmd = LandingCmd(landingTrace=[])
+    misc._fastRoach(cmd)
+    assert steps(misc)[-1] == ('fps', 'doBlindMove') and cmd.replies[-1][0] == 'f', cmd.replies
+
+
+def test_fastRoachLandingTracePushesWhenTheTraceCannotStart(monkeypatch):
+    """A trace that raises before it runs still leaves the cobras pushed."""
+    misc = landingTraceMisc(monkeypatch, TRACE_CONFIG, traceRaises=True)
+    cmd = LandingCmd(landingTrace=[])
+    misc._fastRoach(cmd)
+    assert steps(misc)[-1] == ('fps', 'doBlindMove'), steps(misc)
+    assert cmd.replies[-1][0] == 'f' and 'pushed' in cmd.replies[-1][1], cmd.replies
