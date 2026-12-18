@@ -209,7 +209,7 @@ class FpsCmd(object):
 
     def moveToPfsDesign(self, cmd):
         """
-        `iic moveToPfsDesign designId=??? [targetMaskFile=SSS] [name=\"SSS\"] [comments=\"SSS\"]`
+        `iic moveToPfsDesign designId=??? [maskFile=SSS] [targetMaskFile=SSS] [name=\"SSS\"] [comments=\"SSS\"]`
 
         Move cobras to provided pfsDesignId.
 
@@ -217,6 +217,8 @@ class FpsCmd(object):
         ---------
         designId : `int`
            specified designId .
+        maskFile : `str`
+           maskFile name: only its cobras move, the others stay where they are, even with goHome.
         targetMaskFile : `str`
            maskFile name: only its cobras go to their design target, the other working cobras go to their
            black dot.

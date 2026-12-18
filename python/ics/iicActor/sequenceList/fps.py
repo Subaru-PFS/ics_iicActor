@@ -137,9 +137,9 @@ class MoveToPfsDesign(FpsSequence):
     def fromCmdKeys(cls, iicActor, cmdKeys, designId):
         seqKeys = translate.seqKeys(cmdKeys)
 
-        # maskFile = translate.getMaskFilePathFromCmd(cmdKeys, iicActor.actorConfig)
-        # Removing maskFile for now, it's broken on fps side (per INSTRM-2192)
-        maskFile = False
+        maskFile = translate.getMaskFilePathFromCmd(cmdKeys, iicActor.actorConfig)
+        if maskFile and not os.path.isfile(maskFile):
+            raise ValueError(f'maskFile {maskFile} does not exist')
         targetMaskFile = False
         if 'targetMaskFile' in cmdKeys:
             targetMaskFile = translate.constructMaskFilePath(cmdKeys['targetMaskFile'].values[0],
