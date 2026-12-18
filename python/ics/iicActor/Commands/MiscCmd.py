@@ -56,7 +56,8 @@ class MiscCmd(object):
             ('fiberIdentification', f'[<fiberGroups>] {commonArgs}', self.fiberIdentification),
             ('dotRoach', f'[<exptime>] [<maskFile>] [@(hscLamps)] [<mode>] {identArgs} {translate.seqArgs}',
              self.dotRoach),
-            ('fastRoach', f'[<maskFile>] [@postFrame] [@landingTrace] [<halogen>] {identArgs} {translate.seqArgs}',
+            ('fastRoach', f'[<maskFile>] [@postFrame] [@landingTrace] [@postBlindTrace] [<halogen>] {identArgs} '
+                          f'{translate.seqArgs}',
              self.fastRoach),
             ('thetaPhiScan', 'start', self.startNewThetaPhiScan),
             ('thetaPhiScan', f'takeNextTheta [<groupId>] [<thetaAngle>] [<exptime>] {identArgs} {translate.seqArgs}',
@@ -370,12 +371,13 @@ class MiscCmd(object):
 
         With postFrame, then take one MCS frame of where they ended.  With landingTrace, the
         convergence stops at the landing depth, a scienceTrace is taken there, and fps doBlindMove
-        then pushes the cobras to their target depth.
+        then pushes the cobras to their target depth.  With postBlindTrace, a scienceTrace is taken
+        once the cobras are pushed.
         """
         self._fastRoach(cmd)
 
-    def _landingTrace(self, cmdKeys):
-        """The scienceTrace of fastRoach landingTrace.
+    def _fastRoachTrace(self, cmdKeys, comments):
+        """A scienceTrace of fastRoach, commented `comments`.
 
         Its halogen time and cameras come from the command, else from fastRoach.landingTrace of the iic
         config: exptime, and idDict as keysToCam takes it.
@@ -393,7 +395,16 @@ class MiscCmd(object):
         seqKeys = translate.seqKeys(cmdKeys)
         return calibSequenceList.ScienceTrace(cams, dict(halogen=int(round(halogen))), 1, translate.windowKeys(cmdKeys),
                                               name=seqKeys['name'], groupId=seqKeys['groupId'],
-                                              comments='fastRoach landing depth')
+                                              comments=comments)
+
+    def _runFastRoachTrace(self, cmd, trace, what):
+        """Run `trace`; whether it completed.  One that cannot start is warned about, not raised."""
+        try:
+            self.engine.run(cmd, trace, doFinish=False, failCmd=False)
+        except Exception as e:
+            cmd.warn(f'text={qstr(f"fastRoach {what} trace not started: {e}")}')
+            return False
+        return trace.status.flag == Flag.FINISHED
 
     def _fastRoach(self, cmd):
         cmdKeys = cmd.cmd.keywords
@@ -402,18 +413,19 @@ class MiscCmd(object):
             return
 
         landingTrace = 'landingTrace' in cmdKeys
-        trace = None
+        postBlindTrace = 'postBlindTrace' in cmdKeys
         if landingTrace:
             postFrame = 'postFrame' in cmdKeys or self.actor.actorConfig['fastRoach'].get('postFrame', False)
             if postFrame:
                 cmd.fail('text="fastRoach: postFrame measures the push of the convergence, which landingTrace '
                          'moves after the trace; use one or the other"')
                 return
-            try:
-                trace = self._landingTrace(cmdKeys)
-            except Exception as e:
-                cmd.fail(f'text={qstr(f"fastRoach landingTrace: {e}")}')
-                return
+        try:
+            landing = self._fastRoachTrace(cmdKeys, 'fastRoach landing depth') if landingTrace else None
+            postBlind = self._fastRoachTrace(cmdKeys, 'fastRoach after blind push') if postBlindTrace else None
+        except Exception as e:
+            cmd.fail(f'text={qstr(f"fastRoach trace: {e}")}')
+            return
 
         maskFileArgs = translate.getMaskFileArgsFromCmd(cmdKeys, self.actor.actorConfig)
         cmdVar = self._callFps(cmd, f'createBlackDotDesign {maskFileArgs}'.strip(), 10)
@@ -424,28 +436,36 @@ class MiscCmd(object):
 
         fastRoach = fpsSequenceList.FastRoach.fromCmdKeys(self.actor, cmdKeys, designId=designId,
                                                           noBlindMove=landingTrace)
-        if not landingTrace:
+        if not (landingTrace or postBlindTrace):
             self.engine.run(cmd, fastRoach)
             return
 
         self.engine.run(cmd, fastRoach, doFinish=False, failCmd=False)
         if fastRoach.status.flag != Flag.FINISHED:
-            cmd.fail('text="fastRoach: convergence not completed; no trace taken, nothing pushed"')
+            nothingPushed = ', nothing pushed' if landingTrace else ''
+            cmd.fail(f'text="fastRoach: convergence not completed; no trace taken{nothingPushed}"')
             return
 
-        # The push is what hides the fibres: it runs whether the trace was taken or not.
-        try:
-            self.engine.run(cmd, trace, doFinish=False, failCmd=False)
-            traced = trace.status.flag == Flag.FINISHED
-        except Exception as e:
-            cmd.warn(f'text={qstr(f"fastRoach landing trace not started: {e}")}')
-            traced = False
-        if self._callFps(cmd, 'doBlindMove', 60) is None:
+        done, failures = ['converged'], []
+        if landingTrace:
+            # The push is what hides the fibres: it runs whether the trace was taken or not.
+            if self._runFastRoachTrace(cmd, landing, 'landing'):
+                done.append('traced at the landing depth')
+            else:
+                failures.append('landing trace not completed')
+            if self._callFps(cmd, 'doBlindMove', 60) is None:
+                return
+            done.append('pushed')
+        if postBlindTrace:
+            if self._runFastRoachTrace(cmd, postBlind, 'post-blind'):
+                done.append('traced after the push')
+            else:
+                failures.append('post-blind trace not completed')
+
+        if failures:
+            cmd.fail(f'text="fastRoach: {"; ".join(failures)}; the cobras were pushed"')
             return
-        if not traced:
-            cmd.fail('text="fastRoach: landing trace not completed; the cobras were pushed"')
-            return
-        cmd.finish('text="fastRoach: converged, traced at the landing depth, pushed"')
+        cmd.finish(f'text="fastRoach: {", ".join(done)}"')
 
     @singleShot
     def dotRoach(self, cmd):
