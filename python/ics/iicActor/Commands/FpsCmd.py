@@ -310,9 +310,11 @@ class FpsCmd(object):
 
     def cobraMoveAngles(self, cmd):
         """
-        `iic cobraMoveAngles angle=N [name=\"SSS\"] [comments=\"SSS\"]`
+        `iic cobraMoveAngles @(phi|theta) angle=N [maskFile=SSS] [name=\"SSS\"] [comments=\"SSS\"]`
 
-        Move Theta/Phi arm to angle.
+        Move the Theta/Phi arms by angle, open loop. fps takes an MCS frame after the move and
+        builds a pfsConfig from it against the current design, both in the sequence's visit;
+        genPfsConfig is accepted and is the default.
 
         Parameters
         ---------
