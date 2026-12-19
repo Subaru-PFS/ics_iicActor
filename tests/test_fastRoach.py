@@ -72,6 +72,7 @@ def miscCmd(fpsReply):
                                       run=lambda cmd, sequence, **kwargs: log.append(('run', sequence))))
     misc = miscCmdModule.MiscCmd(actor)
     misc._callFps = callFps
+    misc._callDrp = lambda cmd, cmdStr, timeLim: log.append(('drp', cmdStr)) and False
     misc.log = log
     return misc
 
@@ -184,6 +185,7 @@ class ScienceTrace:
     def __init__(self, cams, lampsKeys, duplicate, windowKeys, **seqKeys):
         self.cams, self.lampsKeys, self.duplicate, self.seqKeys = cams, lampsKeys, duplicate, seqKeys
         self.status = types.SimpleNamespace(flag=Flag.INIT)
+        self.subCmds = [types.SimpleNamespace(visitId=158116)]
 
 
 def landingTraceMisc(monkeypatch, landingTrace=None, failed=(), pushFails=False, traceRaises=False,
@@ -370,3 +372,54 @@ def test_fastRoachPostBlindTraceWithoutAHalogenTimeMovesNothing(monkeypatch):
     cmd = LandingCmd(postBlindTrace=[])
     misc._fastRoach(cmd)
     assert steps(misc) == [] and cmd.replies[-1][0] == 'f' and 'halogen' in cmd.replies[-1][1], cmd.replies
+
+
+def withDrp(misc, fails=()):
+    """`misc` with a drp that succeeds, except for the commands starting as in `fails`."""
+    def callDrp(cmd, cmdStr, timeLim):
+        misc.log.append(('drp', cmdStr))
+        return not cmdStr.startswith(fails)
+
+    misc._callDrp = callDrp
+    return misc
+
+
+def drpAndFps(misc):
+    """The drp and fps commands, in order."""
+    return [(kind, entry) for kind, entry in misc.log if kind in ('drp', 'fps')]
+
+
+def test_fastRoachLandingTracePushesFromTheLandingFlux(monkeypatch):
+    """drp calibrates during the convergence, extracts the landing trace, and fps pushes from its flux."""
+    misc = withDrp(landingTraceMisc(monkeypatch, TRACE_CONFIG))
+    cmd = LandingCmd(landingTrace=[])
+    misc._fastRoach(cmd)
+    assert drpAndFps(misc) == [('fps', 'createBlackDotDesign'), ('drp', 'startFastRoach'),
+                               ('drp', 'fastRoachFlux visit=158116'), ('fps', 'doBlindMove fluxVisit=158116')]
+    assert [kind for kind, _ in misc.log if kind in ('drp', 'run')][:2] == ['drp', 'run'], misc.log
+    assert cmd.replies[-1] == (':', 'text="fastRoach: converged, traced at the landing depth, '
+                                    'pushed from the landing flux"'), cmd.replies
+
+
+def test_fastRoachWithoutCalibrationPushesFromTheEstimate(monkeypatch):
+    misc = withDrp(landingTraceMisc(monkeypatch, TRACE_CONFIG), fails=('startFastRoach',))
+    misc._fastRoach(LandingCmd(landingTrace=[]))
+    assert drpAndFps(misc)[-2:] == [('drp', 'startFastRoach'), ('fps', 'doBlindMove')], drpAndFps(misc)
+
+
+def test_fastRoachWithoutLandingFluxPushesFromTheEstimate(monkeypatch):
+    misc = withDrp(landingTraceMisc(monkeypatch, TRACE_CONFIG), fails=('fastRoachFlux',))
+    misc._fastRoach(LandingCmd(landingTrace=[]))
+    assert drpAndFps(misc)[-2:] == [('drp', 'fastRoachFlux visit=158116'), ('fps', 'doBlindMove')]
+
+
+def test_fastRoachWithoutLandingTraceAsksNothingOfDrp(monkeypatch):
+    misc = withDrp(landingTraceMisc(monkeypatch, TRACE_CONFIG))
+    misc._fastRoach(LandingCmd(postBlindTrace=[]))
+    assert not [entry for kind, entry in misc.log if kind == 'drp'], misc.log
+
+
+def test_aFailedLandingTraceIsNotExtracted(monkeypatch):
+    misc = withDrp(landingTraceMisc(monkeypatch, TRACE_CONFIG, failedTraces=('fastRoach landing depth',)))
+    misc._fastRoach(LandingCmd(landingTrace=[]))
+    assert drpAndFps(misc)[-2:] == [('drp', 'startFastRoach'), ('fps', 'doBlindMove')], drpAndFps(misc)
