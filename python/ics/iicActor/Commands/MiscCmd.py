@@ -143,6 +143,26 @@ class MiscCmd(object):
             return None
         return cmdVar
 
+    def _callDrp(self, cmd, cmdStr, timeLim):
+        """Send `cmdStr` to drp for `cmd`; whether it succeeded.  A failure is warned about on `cmd`."""
+        cmdVar = self.actor.cmdr.call(actor='drp', cmdStr=cmdStr, forUserCmd=cmd, timeLim=timeLim)
+        if cmdVar.didFail:
+            cmd.warn(f'text={qstr(f"drp {cmdStr} failed: {cmdUtils.interpretFailure(cmdVar)}")}')
+            return False
+        return True
+
+    def _stopFastRoach(self):
+        """Have drp reduce again after a fastRoach; a failure is warned about on the actor's bcast."""
+        cmdVar = self.actor.cmdr.call(actor='drp', cmdStr='stopFastRoach', timeLim=10)
+        if cmdVar.didFail:
+            self.actor.bcast.warn(f'text={qstr(f"drp stopFastRoach failed: {cmdUtils.interpretFailure(cmdVar)}")}')
+
+    @staticmethod
+    def _traceVisit(trace):
+        """The visit of the last exposure of `trace`, None if it took none."""
+        visits = [subCmd.visitId for subCmd in trace.subCmds if getattr(subCmd, 'visitId', -1) != -1]
+        return visits[-1] if visits else None
+
     def _declareTurnedDotDesign(self, cmd, cmdKeys, config):
         """Have fps create the black-dot design with its dots turned into view, and declare it.
 
@@ -373,6 +393,10 @@ class MiscCmd(object):
         convergence stops at the landing depth, a scienceTrace is taken there, and fps doBlindMove
         then pushes the cobras to their target depth.  With postBlindTrace, a scienceTrace is taken
         once the cobras are pushed.
+
+        With landingTrace, drp builds its fastRoach calibration while the cobras converge, and
+        extracts the landing trace into dot_roach_flux, from which fps sizes the push; if drp
+        fails, fps pushes from its own estimate.
         """
         self._fastRoach(cmd)
 
@@ -436,36 +460,45 @@ class MiscCmd(object):
 
         fastRoach = fpsSequenceList.FastRoach.fromCmdKeys(self.actor, cmdKeys, designId=designId,
                                                           noBlindMove=landingTrace)
-        if not (landingTrace or postBlindTrace):
-            self.engine.run(cmd, fastRoach)
-            return
-
-        self.engine.run(cmd, fastRoach, doFinish=False, failCmd=False)
-        if fastRoach.status.flag != Flag.FINISHED:
-            nothingPushed = ', nothing pushed' if landingTrace else ''
-            cmd.fail(f'text="fastRoach: convergence not completed; no trace taken{nothingPushed}"')
-            return
-
-        done, failures = ['converged'], []
-        if landingTrace:
-            # The push is what hides the fibres: it runs whether the trace was taken or not.
-            if self._runFastRoachTrace(cmd, landing, 'landing'):
-                done.append('traced at the landing depth')
-            else:
-                failures.append('landing trace not completed')
-            if self._callFps(cmd, 'doBlindMove', 60) is None:
+        fluxPush = landingTrace and self._callDrp(cmd, 'startFastRoach', 60)
+        try:
+            if not (landingTrace or postBlindTrace):
+                self.engine.run(cmd, fastRoach)
                 return
-            done.append('pushed')
-        if postBlindTrace:
-            if self._runFastRoachTrace(cmd, postBlind, 'post-blind'):
-                done.append('traced after the push')
-            else:
-                failures.append('post-blind trace not completed')
 
-        if failures:
-            cmd.fail(f'text="fastRoach: {"; ".join(failures)}; the cobras were pushed"')
-            return
-        cmd.finish(f'text="fastRoach: {", ".join(done)}"')
+            self.engine.run(cmd, fastRoach, doFinish=False, failCmd=False)
+            if fastRoach.status.flag != Flag.FINISHED:
+                nothingPushed = ', nothing pushed' if landingTrace else ''
+                cmd.fail(f'text="fastRoach: convergence not completed; no trace taken{nothingPushed}"')
+                return
+
+            done, failures = ['converged'], []
+            if landingTrace:
+                # The push is what hides the fibres: it runs whether the trace was taken or not.
+                pushCmd = 'doBlindMove'
+                if self._runFastRoachTrace(cmd, landing, 'landing'):
+                    done.append('traced at the landing depth')
+                    fluxVisit = self._traceVisit(landing) if fluxPush else None
+                    if fluxVisit is not None and self._callDrp(cmd, f'fastRoachFlux visit={fluxVisit}', 300):
+                        pushCmd = f'doBlindMove fluxVisit={fluxVisit}'
+                else:
+                    failures.append('landing trace not completed')
+                if self._callFps(cmd, pushCmd, 60) is None:
+                    return
+                done.append('pushed from the landing flux' if pushCmd != 'doBlindMove' else 'pushed')
+            if postBlindTrace:
+                if self._runFastRoachTrace(cmd, postBlind, 'post-blind'):
+                    done.append('traced after the push')
+                else:
+                    failures.append('post-blind trace not completed')
+
+            if failures:
+                cmd.fail(f'text="fastRoach: {"; ".join(failures)}; the cobras were pushed"')
+                return
+            cmd.finish(f'text="fastRoach: {", ".join(done)}"')
+        finally:
+            if landingTrace:
+                self._stopFastRoach()
 
     @singleShot
     def dotRoach(self, cmd):
