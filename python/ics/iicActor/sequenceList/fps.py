@@ -318,14 +318,15 @@ class GenBlackDotsConfig(GenPfsConfigFromMcs):
 
 
 class CobraMoveAngles(FpsSequence):
-    """ fps MotorOntimeSearch command. """
+    """fps cobraMoveAngles, in the sequence's visit: the MCS frame taken after the move and the
+    pfsConfig built from it carry that visit."""
     seqtype = 'cobraMoveAngles'
 
-    def __init__(self, phi, theta, angle, maskFile, genPfsConfig, exptime, designId, **fpsKeys):
+    def __init__(self, phi, theta, angle, maskFile, exptime, designId, **fpsKeys):
         super().__init__(**fpsKeys)
 
-        self.add('fps', f'cobraMoveAngles', phi=phi, theta=theta, angle=angle, maskFile=maskFile,
-                 genPfsConfig=genPfsConfig, designId=designId)
+        self.add('fps', f'cobraMoveAngles', parseVisit=True, phi=phi, theta=theta, angle=angle,
+                 maskFile=maskFile, expTime=exptime, genPfsConfig=True, designId=designId, timeLim=120)
 
     @classmethod
     def fromCmdKeys(cls, iicActor, cmdKeys, designId):
@@ -337,12 +338,10 @@ class CobraMoveAngles(FpsSequence):
         angle = cmdKeys['angle'].values[0]
         maskFile = translate.getMaskFilePathFromCmd(cmdKeys, iicActor.actorConfig)
 
-        genPfsConfig = 'genPfsConfig' in cmdKeys
-        designId = designId if genPfsConfig else None
         exptime = translate.resolveMcsExptime(cmdKeys, iicActor.actorConfig)
         illuminators = translate.illuminatorKeys(iicActor.actorConfig)
 
-        return cls(phi, theta, angle, maskFile, genPfsConfig, exptime, designId, **seqKeys, **illuminators)
+        return cls(phi, theta, angle, maskFile, exptime, designId, **seqKeys, **illuminators)
 
 
 class CobraMoveSteps(FpsSequence):
